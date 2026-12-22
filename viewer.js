@@ -30,7 +30,7 @@ function unlock(message) {
 }
 
 async function read(name) {
-  const resp = await fetch('data/' + name + '.bin', { credentials: 'omit', referrerPolicy: 'no-referrer' });
+  const resp = await fetch('data/' + name + '.bin?v=20261222', { credentials: 'omit', referrerPolicy: 'no-referrer' });
   if (!resp.ok) throw new Error('Fetch failed');
   const meter = $('progress');
   const total = Number(resp.headers.get('Content-Length'));
@@ -70,7 +70,8 @@ function render(markup) {
 
 function showHome(doc) {
   render(doc);
-  document.querySelectorAll('.c').forEach((card, i) => {
+  document.querySelectorAll('.c').forEach((card, position) => {
+    const i = card.dataset.report ?? position;
     card.href = target('?b=' + i);
     const pdf = card.querySelector('u');
     const link = document.createElement('a');
@@ -83,17 +84,50 @@ function showHome(doc) {
   });
 }
 
-function showReport(bytes) {
+function asDataURL(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+// The two interactive documents run with an opaque origin, isolated from the URL key.
+function openInteractive(markup, title) {
+  document.title = title;
+  document.body.className = 'pdf';
+  const frame = document.createElement('iframe');
+  frame.title = title;
+  frame.setAttribute('sandbox', 'allow-scripts allow-popups allow-popups-to-escape-sandbox');
+  frame.setAttribute('allowfullscreen', '');
+  frame.referrerPolicy = 'no-referrer';
+  frame.srcdoc = markup;
+  document.body.replaceChildren(frame);
+  frame.focus();
+}
+
+async function showReport(bytes) {
   const offset = 4 + new DataView(bytes.buffer).getUint32(0, true);
   const bundle = JSON.parse(decoder.decode(bytes.subarray(4, offset)));
   let markup = bundle.html;
   let pos = offset;
+  const replacements = new Map();
   for (const [path, size, type] of bundle.assets) {
     const blob = new Blob([bytes.subarray(pos, pos + size)], { type });
     pos += size;
-    markup = markup.replaceAll(path, URL.createObjectURL(blob));
+    replacements.set(path, bundle.interactive ? asDataURL(blob) : URL.createObjectURL(blob));
   }
   if (pos !== bytes.length) throw new Error('Invalid data');
+  if (bundle.interactive) {
+    await Promise.all([...replacements].map(async ([path, url]) => replacements.set(path, await url)));
+    markup = markup.replace(/src="(assets\/[^"]+)"/g, (attr, path) => {
+      if (!replacements.has(path)) throw new Error('Image missing from report');
+      return 'src="' + replacements.get(path) + '"';
+    });
+    return openInteractive(markup, bundle.title);
+  }
+  for (const [path, url] of replacements) markup = markup.replaceAll(path, url);
   render(markup);
   const resize = () => {
     const zoom = innerWidth < 1300 ? innerWidth / 1300 : '';
@@ -105,9 +139,9 @@ function showReport(bytes) {
 
 function showPDF(home, data, i) {
   const doc = new DOMParser().parseFromString(home, 'text/html');
-  const card = doc.querySelectorAll('.c')[i];
+  const card = doc.querySelector('.c[data-report="' + i + '"]') || doc.querySelectorAll('.c')[i];
   const name = card.querySelector('b').textContent;
-  const filename = card.getAttribute('href').split('/')[0] + '_story.pdf';
+  const filename = card.dataset.filename || card.getAttribute('href').split('/')[0] + '_story.pdf';
   const url = URL.createObjectURL(new Blob([data], { type: 'application/pdf' }));
   document.title = name + ' · PDF';
   document.body.className = 'pdf';
@@ -148,11 +182,11 @@ async function start() {
   const bytes = Uint8Array.from(atob(secret.replace(/_/g,'/').replace(/-/g,'+') + '='), s => s.charCodeAt(0));
   key = await crypto.subtle.importKey('raw', bytes, 'AES-GCM', false, ['decrypt']);
   const home = decoder.decode(await read('home'));
-  if (/^[0-5]$/.test(pdfIndex)) {
+  if (/^[0-7]$/.test(pdfIndex)) {
     $('#caption').textContent = '원본 PDF를 열고 있어요';
     showPDF(home, await read('p' + pdfIndex), Number(pdfIndex));
-  } else if (/^[0-5]$/.test(reportIndex)) {
-    showReport(await read('r' + reportIndex));
+  } else if (/^[0-7]$/.test(reportIndex)) {
+    await showReport(await read('r' + reportIndex));
   } else {
     showHome(home);
   }
